@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex, nofollow">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>KOVA phone link</title>
+<style>
+  :root {
+    --bg: #0e1013; --card: #171a1f; --line: #262b33;
+    --text: #e8eaed; --dim: #8a919c; --blue: #4c8dff; --ok: #3ecf8e; --err: #ff6b6b;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; padding: 20px 16px 40px; background: var(--bg); color: var(--text);
+    font: 16px/1.4 -apple-system, "Inter", system-ui, sans-serif;
+    max-width: 520px; margin-inline: auto;
+  }
+  h1 { font-size: 22px; font-weight: 600; margin: 4px 0 2px; letter-spacing: .5px; }
+  .sub { color: var(--dim); font-size: 14px; margin-bottom: 18px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 16px; padding: 16px; margin-bottom: 14px; }
+  .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; font-size: 14px; color: var(--dim); }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--dim); }
+  .dot.on { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot.busy { background: var(--blue); }
+  .dot.bad { background: var(--err); }
+  button {
+    font: inherit; color: var(--text); background: #20252c; border: 1px solid var(--line);
+    border-radius: 999px; padding: 10px 18px; cursor: pointer;
+  }
+  button.primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 600; }
+  button:disabled { opacity: .4; cursor: default; }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .chips button { padding: 8px 14px; font-size: 14px; }
+  textarea {
+    width: 100%; min-height: 84px; resize: vertical; font: inherit; color: var(--text);
+    background: #11141a; border: 1px solid var(--line); border-radius: 12px; padding: 12px;
+  }
+  .meta { color: var(--dim); font-size: 13px; margin-top: 6px; display: flex; justify-content: space-between; }
+  #log { font: 13px/1.5 ui-monospace, Menlo, monospace; color: var(--dim); max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
+  #log .in { color: var(--ok); } #log .out { color: var(--blue); } #log .err { color: var(--err); }
+  .note { color: var(--dim); font-size: 13px; }
+</style>
+</head>
+<body>
+  <h1>KOVA</h1>
+  <div class="sub">Phone link, stage 1</div>
+
+  <div class="card">
+    <div class="row">
+      <span class="pill"><span id="dot" class="dot"></span><span id="state">Not connected</span></span>
+      <button id="connectBtn" class="primary">Connect</button>
+    </div>
+    <div id="support" class="note" style="margin-top:10px"></div>
+  </div>
+
+  <div class="card">
+    <textarea id="msg" maxlength="120" placeholder="Type something for the glasses..."></textarea>
+    <div class="meta"><span id="count">0 / 120</span><button id="sendBtn" class="primary" disabled>Send</button></div>
+    <div class="chips" id="chips"></div>
+  </div>
+
+  <div class="card">
+    <div class="note" style="margin-bottom:8px">Activity</div>
+    <div id="log"></div>
+  </div>
+
+  <div class="note">Open this page in Bluefy on iPhone. Safari can't do Bluetooth on the web.</div>
+
+<script>
+// ---- Protocol: must match firmware/src/main.cpp ----
+const SERVICE_UUID = "6e4b0001-b5a3-f393-e0a9-e50e24dcca9e";
+const RX_UUID      = "6e4b0002-b5a3-f393-e0a9-e50e24dcca9e";  // phone -> glasses (we write)
+const TX_UUID      = "6e4b0003-b5a3-f393-e0a9-e50e24dcca9e";  // glasses -> phone (we subscribe)
+const DEVICE_NAME  = "KOVA";
+const QUICK = ["PING", "Hello KOVA", "Test 123", "Coffee mug"];
+
+const $ = id => document.getElementById(id);
+let device = null, rxChar = null, txChar = null;
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+function log(text, cls = "") {
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = new Date().toLocaleTimeString([], {hour12: false}) + "  " + text;
+  $("log").appendChild(line);
+  $("log").scrollTop = $("log").scrollHeight;
+}
+
+function setState(kind, text) {
+  $("dot").className = "dot " + kind;
+  $("state").textContent = text;
+  const connected = kind === "on";
+  $("sendBtn").disabled = !connected;
+  $("connectBtn").textContent = connected ? "Disconnect" : "Connect";
+  document.querySelectorAll("#chips button").forEach(b => b.disabled = !connected);
+}
+
+async function connect() {
+  try {
+    setState("busy", "Searching...");
+    device = await navigator.bluetooth.requestDevice({
+      filters: [{ name: DEVICE_NAME }],
+      optionalServices: [SERVICE_UUID],
+    });
+    device.addEventListener("gattserverdisconnected", onDisconnected);
+    setState("busy", "Connecting...");
+    const server = await device.gatt.connect();
+    const service = await server.getPrimaryService(SERVICE_UUID);
+    rxChar = await service.getCharacteristic(RX_UUID);
+    txChar = await service.getCharacteristic(TX_UUID);
+    txChar.addEventListener("characteristicvaluechanged", e => {
+      log("glasses: " + dec.decode(e.target.value), "in");
+    });
+    await txChar.startNotifications();
+    setState("on", "Connected to " + (device.name || DEVICE_NAME));
+    log("connected", "in");
+  } catch (err) {
+    log("connect failed: " + err.message, "err");
+    setState(err.name === "NotFoundError" ? "" : "bad",
+             err.name === "NotFoundError" ? "Not connected" : "Connection failed");
+  }
+}
+
+function onDisconnected() {
+  log("disconnected", "err");
+  rxChar = txChar = null;
+  setState("", "Not connected");
+}
+
+function disconnect() {
+  if (device && device.gatt.connected) device.gatt.disconnect();
+}
+
+async function send(text) {
+  text = (text ?? "").trim();
+  if (!text || !rxChar) return;
+  try {
+    await rxChar.writeValueWithResponse(enc.encode(text));
+    log("you: " + text, "out");
+  } catch (err) {
+    log("send failed: " + err.message, "err");
+  }
+}
+
+// ---- UI wiring ----
+$("connectBtn").addEventListener("click", () =>
+  (device && device.gatt.connected) ? disconnect() : connect());
+$("sendBtn").addEventListener("click", () => { send($("msg").value); });
+$("msg").addEventListener("input", () => { $("count").textContent = $("msg").value.length + " / 120"; });
+QUICK.forEach(q => {
+  const b = document.createElement("button");
+  b.textContent = q; b.disabled = true;
+  b.addEventListener("click", () => send(q));
+  $("chips").appendChild(b);
+});
+
+if (!("bluetooth" in navigator)) {
+  $("support").textContent = "This browser has no Web Bluetooth. Open the page in Bluefy.";
+  $("connectBtn").disabled = true;
+  setState("bad", "Unsupported browser");
+} else {
+  setState("", "Not connected");
+}
+</script>
+</body>
+</html>
