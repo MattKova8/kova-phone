@@ -33,19 +33,27 @@
   button:disabled { opacity: .4; cursor: default; }
   .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
   .chips button { padding: 8px 14px; font-size: 14px; }
-  textarea {
-    width: 100%; min-height: 84px; resize: vertical; font: inherit; color: var(--text);
+  textarea, input[type=text], input[type=url] {
+    width: 100%; font: inherit; color: var(--text);
     background: #11141a; border: 1px solid var(--line); border-radius: 12px; padding: 12px;
   }
-  .meta { color: var(--dim); font-size: 13px; margin-top: 6px; display: flex; justify-content: space-between; }
+  textarea { min-height: 84px; resize: vertical; }
+  .meta { color: var(--dim); font-size: 13px; margin-top: 6px; display: flex; justify-content: space-between; align-items: center; }
   #log { font: 13px/1.5 ui-monospace, Menlo, monospace; color: var(--dim); max-height: 220px; overflow-y: auto; white-space: pre-wrap; }
   #log .in { color: var(--ok); } #log .out { color: var(--blue); } #log .err { color: var(--err); }
   .note { color: var(--dim); font-size: 13px; }
+  .label { color: var(--dim); font-size: 13px; margin-bottom: 8px; }
+  #preview { display: none; width: 100%; max-height: 240px; object-fit: contain; border-radius: 12px; margin-top: 12px; background: #11141a; }
+  #answer { display: none; margin-top: 12px; padding: 12px; border-radius: 12px; background: #11141a; border: 1px solid var(--line); font-size: 17px; }
+  #rate { display: none; margin-top: 12px; gap: 8px; align-items: center; flex-wrap: wrap; }
+  #fix { display: none; margin-top: 10px; }
+  #fix .row { margin-top: 8px; justify-content: flex-end; }
+  .gap8 { display: flex; gap: 8px; }
 </style>
 </head>
 <body>
   <h1>KOVA</h1>
-  <div class="sub">Phone link, stage 1</div>
+  <div class="sub">Phone link</div>
 
   <div class="card">
     <div class="row">
@@ -56,17 +64,43 @@
   </div>
 
   <div class="card">
+    <div class="label">Backend address</div>
+    <input id="backend" type="url" inputmode="url" autocapitalize="off" autocorrect="off" spellcheck="false"
+           placeholder="https://your-machine.your-tailnet.ts.net">
+    <div class="meta"><span id="backendState">Not tested</span><button id="testBtn">Test</button></div>
+  </div>
+
+  <div class="card">
+    <div class="label">Photo</div>
+    <div class="row">
+      <button id="photoBtn" class="primary">Take or choose photo</button>
+      <span class="note" id="timing"></span>
+    </div>
+    <input id="photoIn" type="file" accept="image/*" hidden>
+    <img id="preview" alt="">
+    <div id="answer"></div>
+    <div id="rate">
+      <span class="note">Was it right?</span>
+      <div class="gap8"><button id="upBtn">&#128077;</button><button id="downBtn">&#128078;</button></div>
+    </div>
+    <div id="fix">
+      <input id="fixText" type="text" maxlength="200" placeholder="What was it really? (optional)">
+      <div class="row"><button id="fixSave" class="primary">Save</button></div>
+    </div>
+  </div>
+
+  <div class="card">
     <textarea id="msg" maxlength="120" placeholder="Type something for the glasses..."></textarea>
     <div class="meta"><span id="count">0 / 120</span><button id="sendBtn" class="primary" disabled>Send</button></div>
     <div class="chips" id="chips"></div>
   </div>
 
   <div class="card">
-    <div class="note" style="margin-bottom:8px">Activity</div>
+    <div class="label">Activity</div>
     <div id="log"></div>
   </div>
 
-  <div class="note">Open this page in Bluefy on iPhone. Safari can't do Bluetooth on the web.</div>
+  <div class="note">Open this page in Bluefy on iPhone. Safari can't do Bluetooth on the web. Tailscale must be on for photos.</div>
 
 <script>
 // ---- Protocol: must match firmware/src/main.cpp ----
@@ -75,9 +109,12 @@ const RX_UUID      = "6e4b0002-b5a3-f393-e0a9-e50e24dcca9e";  // phone -> glasse
 const TX_UUID      = "6e4b0003-b5a3-f393-e0a9-e50e24dcca9e";  // glasses -> phone (we subscribe)
 const DEVICE_NAME  = "KOVA";
 const QUICK = ["PING", "Hello KOVA", "Test 123", "Coffee mug"];
+const STORE_KEY = "kova_backend";
+const REQUEST_TIMEOUT_MS = 90000;  // first photo can be slow while the model loads
 
 const $ = id => document.getElementById(id);
 let device = null, rxChar = null, txChar = null;
+let lastId = null;
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 function log(text, cls = "") {
@@ -88,6 +125,7 @@ function log(text, cls = "") {
   $("log").scrollTop = $("log").scrollHeight;
 }
 
+// ---- Bluetooth (glasses) ----
 function setState(kind, text) {
   $("dot").className = "dot " + kind;
   $("state").textContent = text;
@@ -133,14 +171,131 @@ function disconnect() {
   if (device && device.gatt.connected) device.gatt.disconnect();
 }
 
-async function send(text) {
+async function send(text, quiet = false) {
   text = (text ?? "").trim();
-  if (!text || !rxChar) return;
+  if (!text || !rxChar) return false;
   try {
     await rxChar.writeValueWithResponse(enc.encode(text));
-    log("you: " + text, "out");
+    if (!quiet) log("you: " + text, "out");
+    return true;
   } catch (err) {
     log("send failed: " + err.message, "err");
+    return false;
+  }
+}
+
+// ---- Backend (photo -> answer) ----
+function backendUrl() {
+  let u = $("backend").value.trim().replace(/\/+$/, "");
+  if (u && !/^https?:\/\//i.test(u)) u = "https://" + u;
+  return u;
+}
+
+function saveBackend() {
+  try { localStorage.setItem(STORE_KEY, backendUrl()); } catch (e) { /* storage can be unavailable */ }
+}
+
+function loadBackend() {
+  try { $("backend").value = localStorage.getItem(STORE_KEY) || ""; } catch (e) { /* ignore */ }
+}
+
+async function api(path, options = {}) {
+  const base = backendUrl();
+  if (!base) throw new Error("Enter the backend address first");
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), REQUEST_TIMEOUT_MS);
+  try {
+    const r = await fetch(base + path, { ...options, signal: ctl.signal });
+    if (!r.ok) {
+      let detail = "";
+      try { detail = (await r.json()).detail || ""; } catch (e) { /* not json */ }
+      throw new Error("server said " + r.status + (detail ? ": " + detail : ""));
+    }
+    return await r.json();
+  } catch (err) {
+    if (err.name === "AbortError") throw new Error("timed out (is the PC on?)");
+    if (err instanceof TypeError) throw new Error("can't reach the backend (is Tailscale on?)");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function testBackend() {
+  saveBackend();
+  $("backendState").textContent = "Testing...";
+  try {
+    const h = await api("/health");
+    $("backendState").textContent = "OK, model: " + h.provider;
+    log("backend ok (" + h.provider + ")", "in");
+  } catch (err) {
+    $("backendState").textContent = err.message;
+    log("backend: " + err.message, "err");
+  }
+}
+
+function resetResult() {
+  $("answer").style.display = "none";
+  $("rate").style.display = "none";
+  $("fix").style.display = "none";
+  $("fixText").value = "";
+  $("upBtn").disabled = $("downBtn").disabled = false;
+  $("timing").textContent = "";
+  lastId = null;
+}
+
+async function onPhoto(file) {
+  if (!file) return;
+  resetResult();
+  saveBackend();
+  $("preview").src = URL.createObjectURL(file);
+  $("preview").style.display = "block";
+  $("photoBtn").disabled = true;
+  $("photoBtn").textContent = "Thinking...";
+  if (rxChar) await send("Looking...", true);
+  const t0 = performance.now();
+  try {
+    const form = new FormData();
+    form.append("image", file, file.name || "photo.jpg");
+    const r = await api("/identify", { method: "POST", body: form });
+    const secs = ((performance.now() - t0) / 1000).toFixed(1);
+    $("answer").textContent = r.text;
+    $("answer").style.display = "block";
+    $("timing").textContent = secs + " s";
+    log("answer: " + r.text + " (" + secs + " s)", "in");
+    lastId = r.id;
+    if (lastId) $("rate").style.display = "flex";
+    if (rxChar) {
+      const ok = await send(r.text, true);
+      log(ok ? "sent to glasses" : "could not send to glasses", ok ? "out" : "err");
+    } else {
+      log("glasses not connected, answer shown here only");
+    }
+  } catch (err) {
+    $("answer").textContent = "Error: " + err.message;
+    $("answer").style.display = "block";
+    log("photo failed: " + err.message, "err");
+    if (rxChar) await send("Error. Try again.", true);
+  } finally {
+    $("photoBtn").disabled = false;
+    $("photoBtn").textContent = "Take or choose photo";
+    $("photoIn").value = "";
+  }
+}
+
+async function rate(rating, correction) {
+  if (!lastId) return;
+  try {
+    await api("/feedback", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: lastId, rating, correction: correction || null }),
+    });
+    log("feedback saved: " + rating + (correction ? " (" + correction + ")" : ""), "out");
+    return true;
+  } catch (err) {
+    log("feedback failed: " + err.message, "err");
+    return false;
   }
 }
 
@@ -149,6 +304,23 @@ $("connectBtn").addEventListener("click", () =>
   (device && device.gatt.connected) ? disconnect() : connect());
 $("sendBtn").addEventListener("click", () => { send($("msg").value); });
 $("msg").addEventListener("input", () => { $("count").textContent = $("msg").value.length + " / 120"; });
+$("testBtn").addEventListener("click", testBackend);
+$("backend").addEventListener("change", saveBackend);
+$("photoBtn").addEventListener("click", () => $("photoIn").click());
+$("photoIn").addEventListener("change", e => onPhoto(e.target.files[0]));
+$("upBtn").addEventListener("click", async () => {
+  $("upBtn").disabled = $("downBtn").disabled = true;
+  $("fix").style.display = "none";
+  await rate("up");
+});
+$("downBtn").addEventListener("click", () => {
+  $("upBtn").disabled = $("downBtn").disabled = true;
+  $("fix").style.display = "block";
+});
+$("fixSave").addEventListener("click", async () => {
+  const ok = await rate("down", $("fixText").value.trim());
+  if (ok) $("fix").style.display = "none";
+});
 QUICK.forEach(q => {
   const b = document.createElement("button");
   b.textContent = q; b.disabled = true;
@@ -156,6 +328,7 @@ QUICK.forEach(q => {
   $("chips").appendChild(b);
 });
 
+loadBackend();
 if (!("bluetooth" in navigator)) {
   $("support").textContent = "This browser has no Web Bluetooth. Open the page in Bluefy.";
   $("connectBtn").disabled = true;
